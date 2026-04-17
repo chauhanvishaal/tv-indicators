@@ -1,0 +1,340 @@
+//@version=5
+indicator("Weekly Value Area & POC", "W-VAH/VAL/POC", overlay=true, max_lines_count=500, max_boxes_count=500)
+
+// Input parameters
+valueAreaPercent = input.float(70.0, "Value Area %", minval=50.0, maxval=95.0, step=5.0, tooltip="Percentage of volume to include in value area calculation")
+showCurrentWeek = input.bool(true, "Show Current Week", tooltip="Display current week's levels")
+showPreviousWeeks = input.int(4, "Previous Weeks to Show", minval=0, maxval=10, tooltip="Number of previous weeks to display")
+pocLineWidth = input.int(2, "POC Line Width", minval=1, maxval=5)
+valueAreaLineWidth = input.int(1, "Value Area Line Width", minval=1, maxval=3)
+
+// Colors
+pocColor = input.color(color.red, "POC Color")
+vahColor = input.color(color.blue, "VAH Color")  
+valColor = input.color(color.blue, "VAL Color")
+valueAreaFillColor = input.color(color.new(color.blue, 90), "Value Area Fill Color")
+
+// Long Signal Parameters
+showLongSignals = input.bool(true, "Show Long Signals", group="Long Signals")
+liquiditySweepThreshold = input.float(0.5, "Liquidity Sweep Threshold %", minval=0.1, maxval=2.0, step=0.1, tooltip="Percentage below VAH that constitutes a liquidity sweep", group="Long Signals")
+engulfingMinSize = input.float(1.5, "Min Engulfing Body Ratio", minval=1.1, maxval=3.0, step=0.1, tooltip="Minimum body size ratio for bullish engulfing", group="Long Signals")
+absorptionMaxWickRatio = input.float(0.3, "Max Absorption Wick Ratio", minval=0.1, maxval=0.5, step=0.05, tooltip="Maximum wick to body ratio for absorption", group="Long Signals")
+absorptionVolumeThreshold = input.float(0.7, "Absorption Volume Threshold", minval=0.3, maxval=1.0, step=0.1, tooltip="Maximum volume ratio vs average for absorption", group="Long Signals")
+longSignalColor = input.color(color.green, "Long Signal Color", group="Long Signals")
+
+// Weekly timeframe detection
+isNewWeek = ta.change(time("1W")) != 0
+
+// Variables to store weekly data
+var float[] weeklyHigh = array.new<float>()
+var float[] weeklyLow = array.new<float>()
+var float[] weeklyVolume = array.new<float>()
+var int[] weeklyBars = array.new<int>()
+var float[] weeklyPOC = array.new<float>()
+var float[] weeklyVAH = array.new<float>()
+var float[] weeklyVAL = array.new<float>()
+var int[] weeklyStartTime = array.new<int>()
+var int[] weeklyEndTime = array.new<int>()
+
+// Price levels and volume tracking
+var float[] priceLevels = array.new<float>()
+var float[] volumeAtPrice = array.new<float>()
+var int currentWeekStartBar = 0
+
+// Long Signal Tracking Variables
+var bool liquiditySweepOccurred = false
+var bool vahReclaimed = false
+var float vahReclaimPrice = na
+var int vahReclaimBar = na
+var bool longSignalTriggered = false
+var float lastVAH = na
+var float avgVolume = ta.sma(volume, 20)
+
+// Initialize new week
+if isNewWeek
+    currentWeekStartBar := bar_index
+    array.clear(priceLevels)
+    array.clear(volumeAtPrice)
+
+// Function to detect bullish engulfing pattern
+detectBullishEngulfing() =>
+    bullishEngulfing = false
+    if bar_index > 0
+        prevBodySize = math.abs(close[1] - open[1])
+        currentBodySize = math.abs(close - open)
+        isBullishBar = close > open
+        wasBearishBar = close[1] < open[1]
+        engulfsBody = close > open[1] and open < close[1]
+        
+        bullishEngulfing := isBullishBar and wasBearishBar and engulfsBody and currentBodySize >= prevBodySize * engulfingMinSize
+    bullishEngulfing
+
+// Function to detect strong delta (approximated by volume and price action)
+detectStrongDelta() =>
+    strongDelta = false
+    if bar_index > 0
+        bodySize = math.abs(close - open)
+        barRange = high - low
+        volumeRatio = volume / math.max(avgVolume, 1)
+        bodyToRangeRatio = barRange > 0 ? bodySize / barRange : 0
+        
+        strongDelta := close > open and volumeRatio > 1.2 and bodyToRangeRatio > 0.6
+    strongDelta
+
+// Function to detect absorption pattern
+detectAbsorption(vahLevel) =>
+    absorption = false
+    if bar_index > 0 and not na(vahLevel)
+        bodySize = math.abs(close - open)
+        upperWick = high - math.max(close, open)
+        lowerWick = math.min(close, open) - low
+        maxWick = math.max(upperWick, lowerWick)
+        wickToBodyRatio = bodySize > 0 ? maxWick / bodySize : 0
+        volumeRatio = volume / math.max(avgVolume, 1)
+        isNearVAH = math.abs(close - vahLevel) <= vahLevel * 0.002  // Within 0.2% of VAH
+        
+        absorption := isNearVAH and wickToBodyRatio <= absorptionMaxWickRatio and volumeRatio <= absorptionVolumeThreshold
+    absorption
+
+// Function to get price level index
+getPriceLevelIndex(price) =>
+    tick = syminfo.mintick
+    roundedPrice = math.round(price / tick) * tick
+    
+    levelIndex = -1
+    for i = 0 to array.size(priceLevels) - 1
+        if math.abs(array.get(priceLevels, i) - roundedPrice) < tick / 2
+            levelIndex := i
+            break
+    
+    if levelIndex == -1
+        array.push(priceLevels, roundedPrice)
+        array.push(volumeAtPrice, 0.0)
+        levelIndex := array.size(priceLevels) - 1
+    
+    levelIndex
+
+// Accumulate volume at price levels during the week
+if not isNewWeek or bar_index == 0
+    // Add volume for high, low, close, and middle prices
+    highIndex = getPriceLevelIndex(high)
+    lowIndex = getPriceLevelIndex(low)
+    closeIndex = getPriceLevelIndex(close)
+    
+    // Distribute volume across the bar's price range
+    barRange = high - low
+    if barRange > 0
+        numLevels = math.max(1, math.round(barRange / syminfo.mintick))
+        volumePerLevel = volume / numLevels
+        
+        for i = 0 to array.size(priceLevels) - 1
+            priceLevel = array.get(priceLevels, i)
+            if priceLevel >= low and priceLevel <= high
+                currentVol = array.get(volumeAtPrice, i)
+                array.set(volumeAtPrice, i, currentVol + volumePerLevel)
+    else
+        // All volume at close price if high == low
+        currentVol = array.get(volumeAtPrice, closeIndex)
+        array.set(volumeAtPrice, closeIndex, currentVol + volume)
+
+// Calculate POC and Value Area at week end
+if isNewWeek and array.size(priceLevels) > 0
+    // Find POC (Point of Control) - price with highest volume
+    maxVolume = 0.0
+    pocPrice = 0.0
+    pocIndex = 0
+    
+    for i = 0 to array.size(priceLevels) - 1
+        vol = array.get(volumeAtPrice, i)
+        if vol > maxVolume
+            maxVolume := vol
+            pocPrice := array.get(priceLevels, i)
+            pocIndex := i
+    
+    // Calculate total volume
+    totalVolume = 0.0
+    for i = 0 to array.size(volumeAtPrice) - 1
+        totalVolume += array.get(volumeAtPrice, i)
+    
+    // Calculate Value Area
+    targetVolume = totalVolume * (valueAreaPercent / 100.0)
+    valueAreaVolume = maxVolume
+    
+    // Expand from POC to find VAH and VAL
+    vahIndex = pocIndex
+    valIndex = pocIndex
+    
+    while valueAreaVolume < targetVolume and (vahIndex < array.size(priceLevels) - 1 or valIndex > 0)
+        addHigh = vahIndex < array.size(priceLevels) - 1
+        addLow = valIndex > 0
+        
+        if addHigh and addLow
+            // Choose the side with higher volume
+            highVol = addHigh ? array.get(volumeAtPrice, vahIndex + 1) : 0
+            lowVol = addLow ? array.get(volumeAtPrice, valIndex - 1) : 0
+            
+            if highVol >= lowVol and addHigh
+                vahIndex += 1
+                valueAreaVolume += array.get(volumeAtPrice, vahIndex)
+            else if addLow
+                valIndex -= 1
+                valueAreaVolume += array.get(volumeAtPrice, valIndex)
+        else if addHigh
+            vahIndex += 1
+            valueAreaVolume += array.get(volumeAtPrice, vahIndex)
+        else if addLow
+            valIndex -= 1
+            valueAreaVolume += array.get(volumeAtPrice, valIndex)
+        else
+            break
+    
+    vahPrice = array.get(priceLevels, vahIndex)
+    valPrice = array.get(priceLevels, valIndex)
+    
+    // Store weekly data
+    array.push(weeklyPOC, pocPrice)
+    array.push(weeklyVAH, vahPrice)
+    array.push(weeklyVAL, valPrice)
+    array.push(weeklyStartTime, time[bar_index - currentWeekStartBar])
+    array.push(weeklyEndTime, time[1])
+    
+    // Keep only specified number of weeks
+    maxWeeks = showPreviousWeeks + (showCurrentWeek ? 1 : 0)
+    while array.size(weeklyPOC) > maxWeeks
+        array.shift(weeklyPOC)
+        array.shift(weeklyVAH)
+        array.shift(weeklyVAL)
+        array.shift(weeklyStartTime)
+        array.shift(weeklyEndTime)
+    
+    // Update lastVAH for signal detection
+    if array.size(weeklyVAH) > 1
+        lastVAH := array.get(weeklyVAH, array.size(weeklyVAH) - 2)  // Previous week's VAH
+    
+    // Reset signal states for new week
+    liquiditySweepOccurred := false
+    vahReclaimed := false
+    vahReclaimPrice := na
+    vahReclaimBar := na
+    longSignalTriggered := false
+
+// Drawing function
+drawWeeklyLevels() =>
+    weeksToShow = math.min(array.size(weeklyPOC), showPreviousWeeks + (showCurrentWeek ? 1 : 0))
+    startIndex = math.max(0, array.size(weeklyPOC) - weeksToShow)
+    
+    for i = startIndex to array.size(weeklyPOC) - 1
+        if i >= 0 and i < array.size(weeklyPOC)
+            pocLevel = array.get(weeklyPOC, i)
+            vahLevel = array.get(weeklyVAH, i)
+            valLevel = array.get(weeklyVAL, i)
+            startTime = array.get(weeklyStartTime, i)
+            endTime = array.get(weeklyEndTime, i)
+            
+            // Extend lines to current bar
+            lineEndTime = time
+            
+            // Draw POC line
+            line.new(x1=startTime, y1=pocLevel, x2=lineEndTime, y2=pocLevel, color=pocColor, width=pocLineWidth, style=line.style_solid, extend=extend.none)
+            
+            // Draw VAH line  
+            line.new(x1=startTime, y1=vahLevel, x2=lineEndTime, y2=vahLevel, color=vahColor, width=valueAreaLineWidth, style=line.style_dashed, extend=extend.none)
+            
+            // Draw VAL line
+            line.new(x1=startTime, y1=valLevel, x2=lineEndTime, y2=valLevel, color=valColor, width=valueAreaLineWidth, style=line.style_dashed, extend=extend.none)
+            
+            // Draw value area fill box
+            box.new(left=startTime, top=vahLevel, right=lineEndTime, bottom=valLevel, border_color=color.na, bgcolor=valueAreaFillColor, extend=extend.none)
+            
+            // Add labels for the most recent week
+            if i == array.size(weeklyPOC) - 1
+                label.new(x=lineEndTime, y=pocLevel, text="POC: " + str.tostring(pocLevel, "#.##"), color=color.white, textcolor=pocColor, style=label.style_label_left, size=size.normal)
+                
+                label.new(x=lineEndTime, y=vahLevel, text="VAH: " + str.tostring(vahLevel, "#.##"), color=color.white, textcolor=vahColor, style=label.style_label_left, size=size.small)
+                
+                label.new(x=lineEndTime, y=valLevel, text="VAL: " + str.tostring(valLevel, "#.##"), color=color.white, textcolor=valColor, style=label.style_label_left, size=size.small)
+
+// Draw levels on last bar
+if barstate.islast
+    drawWeeklyLevels()
+
+// Plot current week's developing levels
+var float currentPOC = na
+var float currentVAH = na
+var float currentVAL = na
+
+if showCurrentWeek and not isNewWeek and array.size(priceLevels) > 0
+    // Calculate developing POC
+    maxVolume = 0.0
+    for i = 0 to array.size(priceLevels) - 1
+        vol = array.get(volumeAtPrice, i)
+        if vol > maxVolume
+            maxVolume := vol
+            currentPOC := array.get(priceLevels, i)
+    
+    // Calculate developing Value Area (simplified)
+    if not na(currentPOC)
+        currentVAH := currentPOC
+        currentVAL := currentPOC
+        
+        // Find approximate VAH and VAL
+        for i = 0 to array.size(priceLevels) - 1
+            price = array.get(priceLevels, i)
+            if price > currentPOC
+                currentVAH := math.max(currentVAH, price)
+            if price < currentPOC  
+                currentVAL := math.min(currentVAL, price)
+
+// Long Signal Detection Logic
+if showLongSignals and not na(lastVAH)
+    // Step 1: Check for liquidity sweep below VAH
+    sweepLevel = lastVAH * (1 - liquiditySweepThreshold / 100)
+    if not liquiditySweepOccurred and low <= sweepLevel
+        liquiditySweepOccurred := true
+    
+    // Step 2: Check for VAH reclaim with bullish engulfing or strong delta
+    if liquiditySweepOccurred and not vahReclaimed
+        reclaimCondition = (detectBullishEngulfing() or detectStrongDelta()) and close > lastVAH
+        if reclaimCondition
+            vahReclaimed := true
+            vahReclaimPrice := close
+            vahReclaimBar := bar_index
+    
+    // Step 3: Check for absorption on VAH retest
+    if vahReclaimed and not longSignalTriggered and not na(vahReclaimBar)
+        barssinceReclaim = bar_index - vahReclaimBar
+        if barssinceReclaim >= 1 and barssinceReclaim <= 10  // Allow 1-10 bars for retest
+            if detectAbsorption(lastVAH)
+                longSignalTriggered := true
+
+// Plot developing levels
+plot(showCurrentWeek ? currentPOC : na, "Developing POC", color=color.new(pocColor, 50), linewidth=1)
+plot(showCurrentWeek ? currentVAH : na, "Developing VAH", color=color.new(vahColor, 70), linewidth=1)
+plot(showCurrentWeek ? currentVAL : na, "Developing VAL", color=color.new(valColor, 70), linewidth=1)
+
+// Plot VAH reference line for signals
+plot(showLongSignals ? lastVAH : na, "Previous VAH", color=color.new(vahColor, 60), linewidth=2, style=plot.style_circles)
+
+// Table for current levels display
+if showCurrentWeek and barstate.islast
+    var table infoTable = table.new(position.top_right, 2, 4, bgcolor=color.white, border_width=1)
+    
+    if not na(currentPOC)
+        table.cell(infoTable, 0, 0, "Current Week", text_color=color.black, text_size=size.normal)
+        table.cell(infoTable, 1, 0, "", text_color=color.black)
+        table.cell(infoTable, 0, 1, "POC", text_color=pocColor, text_size=size.small)
+        table.cell(infoTable, 1, 1, str.tostring(currentPOC, "#.##"), text_color=color.black, text_size=size.small)
+        table.cell(infoTable, 0, 2, "VAH", text_color=vahColor, text_size=size.small)
+        table.cell(infoTable, 1, 2, str.tostring(currentVAH, "#.##"), text_color=color.black, text_size=size.small)
+        table.cell(infoTable, 0, 3, "VAL", text_color=valColor, text_size=size.small)
+        table.cell(infoTable, 1, 3, str.tostring(currentVAL, "#.##"), text_color=color.black, text_size=size.small)
+
+// Long Signal Visualization
+if showLongSignals and longSignalTriggered
+    label.new(x=bar_index, y=high, text="LONG", color=longSignalColor, textcolor=color.white, style=label.style_label_up, size=size.normal)
+    alert("Long Signal Triggered: VAH Liquidity Sweep + Reclaim + Absorption at " + str.tostring(close, "#.##"))
+
+// Plot signal states for debugging (optional)
+plotchar(showLongSignals and liquiditySweepOccurred, "Sweep", "S", location.belowbar, color.orange, size=size.tiny)
+plotchar(showLongSignals and vahReclaimed, "Reclaim", "R", location.belowbar, color.blue, size=size.tiny)
+plotchar(showLongSignals and longSignalTriggered, "Signal", "L", location.belowbar, longSignalColor, size=size.small)

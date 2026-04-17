@@ -1,0 +1,283 @@
+//@version=6
+indicator("EFC 3.0 Reversal Indicator", shorttitle="EFC 3.0", overlay=true, max_boxes_count=100, max_lines_count=100)
+
+// ============================================================================
+// EFC 3.0 INPUT PARAMETERS
+// ============================================================================
+
+// Core EFC Settings
+vSurgeThreshold = input.float(2.5, "Volume Surge Threshold", minval=1.5, maxval=5.0, tooltip="Eliminates retail noise - higher = more selective")
+momentumThreshold = input.float(0.3, "Momentum Shift Threshold", minval=0.1, maxval=1.0, tooltip="Required momentum for signal execution")
+exhaustionBars = input.int(5, "Structural Exhaustion Lookback", minval=3, maxval=15, tooltip="Bars to analyze for structural exhaustion")
+warmupBars = input.int(3, "Blue Warmup Duration", minval=1, maxval=10, tooltip="Warmup phase duration in bars")
+
+// Volume Analysis
+volumeMA_Length = input.int(20, "Volume MA Length", minval=5, maxval=50)
+volumeMultiplier = input.float(1.5, "Volume Spike Multiplier", minval=1.1, maxval=3.0)
+
+// Momentum Components
+rsiLength = input.int(14, "RSI Length", minval=5, maxval=30)
+macdFast = input.int(12, "MACD Fast", minval=5, maxval=20)
+macdSlow = input.int(26, "MACD Slow", minval=20, maxval=40)
+macdSignal = input.int(9, "MACD Signal", minval=5, maxval=15)
+
+// Dynamic Targets
+atrLength = input.int(14, "ATR Length for Targets", minval=5, maxval=30)
+targetMultiplier = input.float(2.0, "Target Multiplier", minval=1.0, maxval=5.0)
+
+// Visual Settings
+showWarmupBG = input.bool(true, "Show Blue Warmup Background")
+showExhaustionBG = input.bool(true, "Show Exhaustion Background") 
+showTargets = input.bool(true, "Show Dynamic Targets")
+showMomentumPlot = input.bool(false, "Show Momentum Plot (Separate Pane)")
+
+// ============================================================================
+// CORE EFC 3.0 CALCULATIONS
+// ============================================================================
+
+// Volume Analysis
+volumeMA = ta.sma(volume, volumeMA_Length)
+volumeSpike = volume > volumeMA * volumeMultiplier
+volumeSurge = volume > volumeMA * vSurgeThreshold
+
+// Price Range and Volatility
+priceRange = high - low
+avgRange = ta.sma(priceRange, 20)
+atr = ta.atr(atrLength)
+
+// ============================================================================
+// STRUCTURAL EXHAUSTION DETECTION
+// ============================================================================
+
+structuralExhaustion() =>
+    exhausted = false
+    
+    if bar_index > exhaustionBars
+        // 1. Price Compression Detection
+        recentAvgRange = ta.sma(priceRange, exhaustionBars)
+        olderAvgRange = ta.sma(priceRange[exhaustionBars], exhaustionBars)
+        priceCompression = recentAvgRange < olderAvgRange * 0.8
+        
+        // 2. Volume Divergence (Volume increasing while price compresses)
+        recentVolume = ta.sma(volume, exhaustionBars)
+        olderVolume = ta.sma(volume[exhaustionBars], exhaustionBars)
+        volumeDivergence = recentVolume > olderVolume * 1.3
+        
+        // 3. Failed Breakout Detection
+        recentHigh = ta.highest(high, exhaustionBars)
+        recentLow = ta.lowest(low, exhaustionBars)
+        
+        // Check for failed upside breakout
+        upBreakoutFailed = high[1] >= recentHigh[1] and close < high[1] * 0.998
+        
+        // Check for failed downside breakout  
+        downBreakoutFailed = low[1] <= recentLow[1] and close > low[1] * 1.002
+        
+        failedBreakout = upBreakoutFailed or downBreakoutFailed
+        
+        // 4. Exhaustion Candlestick Patterns
+        doji = math.abs(close - open) < (high - low) * 0.1
+        hammer = (close > open) and ((open - low) > 2 * (close - open)) and ((high - close) < (close - open))
+        shootingStar = (open > close) and ((high - open) > 2 * (open - close)) and ((close - low) < (open - close))
+        
+        exhaustionCandle = doji or hammer or shootingStar
+        
+        // Combined Exhaustion Signal
+        exhausted := (priceCompression and volumeDivergence) or failedBreakout or (exhaustionCandle and volumeSpike)
+    
+    exhausted
+
+// ============================================================================
+// MOMENTUM SHIFT DETECTION
+// ============================================================================
+
+momentumShift() =>
+    // 1. RSI Momentum Component
+    rsi = ta.rsi(close, rsiLength)
+    rsiChange = rsi - rsi[3]
+    rsiMomentum = math.abs(rsiChange) / 100
+    
+    // 2. MACD Momentum Component
+    [macdLine, signalLine, _] = ta.macd(close, macdFast, macdSlow, macdSignal)
+    macdDivergence = math.abs(macdLine - signalLine)
+    macdMomentum = macdDivergence / close
+    
+    // 3. Price Velocity Component
+    priceChange = close - close[3]
+    priceVelocity = math.abs(priceChange / close)
+    
+    // 4. Volume Momentum Component
+    volumeChange = volume - volumeMA
+    volumeMomentum = math.abs(volumeChange) / volumeMA
+    
+    // 5. Bollinger Band Squeeze Component
+    bb_basis = ta.sma(close, 20)
+    bb_dev = ta.stdev(close, 20)
+    bb_upper = bb_basis + (bb_dev * 2)
+    bb_lower = bb_basis - (bb_dev * 2)
+    bb_squeeze = (bb_upper - bb_lower) / bb_basis
+    squeezeMomentum = 1 - bb_squeeze  // Inverse - higher when squeezed
+    
+    // Combined Momentum Score (weighted average)
+    totalMomentum = (rsiMomentum * 0.25) + (macdMomentum * 0.25) + (priceVelocity * 0.3) + (volumeMomentum * 0.15) + (squeezeMomentum * 0.05)
+    totalMomentum
+
+// ============================================================================
+// EFC 3.0 STATE MACHINE
+// ============================================================================
+
+// State Variables
+var bool blueWarmupActive = false
+var int warmupStartBar = 0
+var string efcPhase = "scanning"
+var float dynamicBuyTarget = na
+var float dynamicSellTarget = na
+var bool signalExecuted = false
+
+// Get current calculations
+currentStructuralExhaustion = structuralExhaustion()
+currentMomentumShift = momentumShift()
+
+// Phase 1: Volume Surge + Structural Exhaustion Detection
+volumeSurgeDetected = volumeSurge and currentStructuralExhaustion
+
+// Phase 2: Blue Warmup Trigger
+if volumeSurgeDetected and not blueWarmupActive
+    blueWarmupActive := true
+    warmupStartBar := bar_index
+    efcPhase := "blue_warmup"
+    signalExecuted := false
+    
+    // Reset previous targets
+    dynamicBuyTarget := na
+    dynamicSellTarget := na
+
+// Check warmup expiration
+if blueWarmupActive and (bar_index - warmupStartBar) >= warmupBars
+    blueWarmupActive := false
+    efcPhase := "scanning"
+
+// Phase 3: Momentum Shift + Dynamic Target Execution
+momentumTriggered = currentMomentumShift >= momentumThreshold
+
+if blueWarmupActive and momentumTriggered and not signalExecuted
+    efcPhase := "executing"
+    signalExecuted := true
+    
+    // Determine direction based on price position relative to moving average
+    ma20 = ta.sma(close, 20)
+    ma50 = ta.sma(close, 50)
+    
+    // Bullish context: Price above MAs or bouncing from support
+    bullishContext = close > ma20 and ma20 > ma50
+    
+    // Bearish context: Price below MAs or rejecting from resistance  
+    bearishContext = close < ma20 and ma20 < ma50
+    
+    // Calculate dynamic targets based on ATR and context
+    if bullishContext
+        dynamicBuyTarget := close + (atr * targetMultiplier)
+    
+    if bearishContext
+        dynamicSellTarget := close - (atr * targetMultiplier)
+
+// ============================================================================
+// SIGNAL GENERATION
+// ============================================================================
+
+// EFC 3.0 Buy Signal
+efcBuySignal = blueWarmupActive and momentumTriggered and not signalExecuted and (close > ta.sma(close, 20) or close > open)
+
+// EFC 3.0 Sell Signal
+efcSellSignal = blueWarmupActive and momentumTriggered and not signalExecuted and (close < ta.sma(close, 20) or close < open)
+
+// ============================================================================
+// VISUAL PLOTTING
+// ============================================================================
+
+// Background Colors for EFC Phases
+bgcolor(showExhaustionBG and currentStructuralExhaustion and volumeSurge ? color.new(color.orange, 85) : na, title="Exhaustion + Volume Surge")
+bgcolor(showWarmupBG and blueWarmupActive ? color.new(color.blue, 90) : na, title="Blue Warmup Phase")
+bgcolor(efcPhase == "executing" ? color.new(color.purple, 95) : na, title="Execution Phase")
+
+// Plot EFC Signals
+plotshape(efcBuySignal, style=shape.labelup, location=location.belowbar, color=color.new(color.lime, 0), textcolor=color.white, text="EFC\nBUY", size=size.normal, title="EFC Buy Signal")
+plotshape(efcSellSignal, style=shape.labeldown, location=location.abovebar, color=color.new(color.red, 0), textcolor=color.white, text="EFC\nSELL", size=size.normal, title="EFC Sell Signal")
+
+// Plot Structural Exhaustion Markers
+plotshape(currentStructuralExhaustion and volumeSurge, style=shape.diamond, location=location.belowbar, color=color.orange, size=size.small, title="Structural Exhaustion")
+
+// Plot Volume Surge Markers
+plotshape(volumeSurge, style=shape.triangleup, location=location.bottom, color=color.yellow, size=size.tiny, title="Volume Surge")
+
+// Plot Dynamic Targets
+if showTargets and not na(dynamicBuyTarget)
+    line.new(x1=bar_index-1, y1=close, x2=bar_index+15, y2=dynamicBuyTarget, color=color.lime, width=2, style=line.style_dashed)
+    label.new(x=bar_index+8, y=dynamicBuyTarget, text="BUY TARGET\n" + str.tostring(dynamicBuyTarget, "#.##"), color=color.lime, textcolor=color.white, size=size.small, style=label.style_label_left)
+
+if showTargets and not na(dynamicSellTarget)
+    line.new(x1=bar_index-1, y1=close, x2=bar_index+15, y2=dynamicSellTarget, color=color.red, width=2, style=line.style_dashed)
+    label.new(x=bar_index+8, y=dynamicSellTarget, text="SELL TARGET\n" + str.tostring(dynamicSellTarget, "#.##"), color=color.red, textcolor=color.white, size=size.small, style=label.style_label_left)
+
+// Optional: Plot momentum in separate pane
+plot(showMomentumPlot ? currentMomentumShift : na, title="Momentum Shift", color=color.purple, linewidth=2)
+hline(showMomentumPlot ? momentumThreshold : na, title="Momentum Threshold", color=color.gray, linestyle=hline.style_dashed)
+
+// ============================================================================
+// INFORMATION TABLE
+// ============================================================================
+
+if barstate.islast
+    var table infoTable = table.new(position.top_right, 2, 8, bgcolor=color.white, border_width=1)
+    
+    table.cell(infoTable, 0, 0, "EFC 3.0", text_color=color.black, text_size=size.normal, bgcolor=color.yellow)
+    table.cell(infoTable, 1, 0, "REVERSAL", text_color=color.black, text_size=size.normal, bgcolor=color.yellow)
+    
+    table.cell(infoTable, 0, 1, "Phase", text_color=color.black, text_size=size.small)
+    phaseColor = efcPhase == "executing" ? color.purple : (efcPhase == "blue_warmup" ? color.blue : color.gray)
+    table.cell(infoTable, 1, 1, efcPhase, text_color=phaseColor, text_size=size.small)
+    
+    table.cell(infoTable, 0, 2, "Volume", text_color=color.black, text_size=size.small)
+    volStatus = volumeSurge ? "SURGE" : (volumeSpike ? "SPIKE" : "NORMAL")
+    volColor = volumeSurge ? color.orange : (volumeSpike ? color.yellow : color.gray)
+    table.cell(infoTable, 1, 2, volStatus, text_color=volColor, text_size=size.small)
+    
+    table.cell(infoTable, 0, 3, "Exhaustion", text_color=color.black, text_size=size.small)
+    exhaustionStatus = currentStructuralExhaustion ? "YES" : "NO"
+    exhaustionColor = currentStructuralExhaustion ? color.red : color.gray
+    table.cell(infoTable, 1, 3, exhaustionStatus, text_color=exhaustionColor, text_size=size.small)
+    
+    table.cell(infoTable, 0, 4, "Momentum", text_color=color.black, text_size=size.small)
+    momentumText = str.tostring(currentMomentumShift, "#.###")
+    momentumColor = momentumTriggered ? color.orange : color.gray
+    table.cell(infoTable, 1, 4, momentumText, text_color=momentumColor, text_size=size.small)
+    
+    table.cell(infoTable, 0, 5, "Threshold", text_color=color.black, text_size=size.small)
+    thresholdText = str.tostring(momentumThreshold, "#.###")
+    table.cell(infoTable, 1, 5, thresholdText, text_color=color.gray, text_size=size.small)
+    
+    table.cell(infoTable, 0, 6, "Last Signal", text_color=color.black, text_size=size.small)
+    lastSignal = efcBuySignal ? "BUY" : (efcSellSignal ? "SELL" : "NONE")
+    signalColor = efcBuySignal ? color.lime : (efcSellSignal ? color.red : color.gray)
+    table.cell(infoTable, 1, 6, lastSignal, text_color=signalColor, text_size=size.small)
+    
+    table.cell(infoTable, 0, 7, "Warmup", text_color=color.black, text_size=size.small)
+    warmupStatus = blueWarmupActive ? "ACTIVE" : "INACTIVE"
+    warmupColor = blueWarmupActive ? color.blue : color.gray
+    table.cell(infoTable, 1, 7, warmupStatus, text_color=warmupColor, text_size=size.small)
+
+// ============================================================================
+// ALERTS
+// ============================================================================
+
+alertcondition(volumeSurgeDetected, title="EFC Volume Surge + Exhaustion", message="EFC 3.0: Volume surge detected with structural exhaustion - Blue warmup initiated")
+alertcondition(efcBuySignal, title="EFC 3.0 Buy Signal", message="EFC 3.0 REVERSAL BUY SIGNAL - Volume Surge + Structural Exhaustion + Momentum Shift at {{close}}")
+alertcondition(efcSellSignal, title="EFC 3.0 Sell Signal", message="EFC 3.0 REVERSAL SELL SIGNAL - Volume Surge + Structural Exhaustion + Momentum Shift at {{close}}")
+alertcondition(blueWarmupActive, title="EFC Blue Warmup Active", message="EFC 3.0: Blue warmup phase active - Monitoring for momentum shift")
+
+// Built-in alerts
+if efcBuySignal
+    alert("🚀 EFC 3.0 REVERSAL BUY SIGNAL\nPrice: " + str.tostring(close) + "\nTarget: " + str.tostring(dynamicBuyTarget), alert.freq_once_per_bar)
+
+if efcSellSignal  
+    alert("🔻 EFC 3.0 REVERSAL SELL SIGNAL\nPrice: " + str.tostring(close) + "\nTarget: " + str.tostring(dynamicSellTarget), alert.freq_once_per_bar)

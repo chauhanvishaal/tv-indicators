@@ -1,0 +1,57 @@
+//@version=5
+indicator("W-Bottom Detector", overlay=true)
+
+// Parameters
+rsiLength = input(14, title="RSI Length")
+rsiSource = input(close, title="RSI Source")
+volumeThreshold = input(1.5, title="Volume Spike Multiplier")
+lookback = input(20, title="Swing Low Lookback")
+
+// RSI and Volume
+rsi = ta.rsi(rsiSource, rsiLength)
+volAvg = ta.sma(volume, 20)
+volSpike = volume > volAvg * volumeThreshold
+
+// Swing Low Detection
+pivotLow = ta.pivotlow(low, lookback, lookback)
+var float firstLow = na
+var int firstLowBar = na
+var float secondLow = na
+var int secondLowBar = na
+
+// Track swing lows for W-bottom pattern
+if not na(pivotLow)
+    if na(firstLow)
+        firstLow := low[lookback]
+        firstLowBar := bar_index - lookback
+    else if na(secondLow) and low[lookback] > firstLow * 0.98 and low[lookback] < firstLow * 1.02
+        // Second low should be roughly equal to first low (within 2%)
+        secondLow := low[lookback]
+        secondLowBar := bar_index - lookback
+    else if low[lookback] < firstLow * 0.9
+        // Reset if we find a significantly lower low
+        firstLow := low[lookback]
+        firstLowBar := bar_index - lookback
+        secondLow := na
+        secondLowBar := na
+
+// W-Bottom Logic - look for double bottom with higher RSI on second low
+var bool wBottomDetected = false
+if not na(firstLow) and not na(secondLow) and not wBottomDetected
+    barsApart = secondLowBar - firstLowBar
+    if barsApart >= lookback and barsApart <= lookback * 3
+        // Check if current price breaks above the middle high
+        middleHigh = ta.highest(high, math.round(barsApart / 2))
+        if close > middleHigh and volSpike
+            wBottomDetected := true
+            // Reset for next pattern
+            firstLow := na
+            secondLow := na
+            firstLowBar := na
+            secondLowBar := na
+
+// Reset detection flag after some bars
+if wBottomDetected and bar_index > secondLowBar + 10
+    wBottomDetected := false
+
+plotshape(wBottomDetected, location=location.belowbar, color=color.green, style=shape.labelup, text="W", size=size.normal)

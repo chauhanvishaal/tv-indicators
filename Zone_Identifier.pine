@@ -1,0 +1,531 @@
+//@version=5
+indicator("MES Zone Identifier - Prop Trader Edition", "MES-Zones", overlay=true, max_lines_count=500, max_boxes_count=500, max_labels_count=500)
+
+// ===========================================================================================
+// PROP TRADER ZONE IDENTIFIER FOR MES (Micro E-mini S&P 500)
+// Designed for institutional behavior analysis and scalping
+// ===========================================================================================
+
+// === INPUT PARAMETERS ===
+// Zone Detection Settings
+zoneLookback = input.int(20, "Zone Detection Lookback", minval=5, maxval=100, group="Zone Settings")
+minZoneHeight = input.float(2.0, "Minimum Zone Height (Points)", minval=0.5, maxval=10.0, step=0.25, group="Zone Settings")
+zoneStrength = input.int(3, "Zone Strength (Touches)", minval=2, maxval=10, group="Zone Settings")
+
+// Market Structure Settings
+swingLookback = input.int(10, "Swing Point Lookback", minval=3, maxval=50, group="Market Structure")
+trendLookback = input.int(50, "Trend Analysis Period", minval=20, maxval=200, group="Market Structure")
+
+// Volume Analysis
+volSMALength = input.int(20, "Volume SMA Length", minval=10, maxval=50, group="Volume Analysis")
+highVolThreshold = input.float(1.5, "High Volume Threshold", minval=1.1, maxval=3.0, step=0.1, group="Volume Analysis")
+
+// Display Settings
+showBuyersControl = input.bool(true, "Show Buyers Control Above", group="Display")
+showSellersControl = input.bool(true, "Show Sellers Control Below", group="Display") 
+showWeeklyPivot = input.bool(true, "Show Weekly Pivot", group="Display")
+showDMZ = input.bool(true, "Show Decision Making Zone", group="Display")
+showSellersExhaustion = input.bool(true, "Show Sellers Exhaustion", group="Display")
+showZoneLabels = input.bool(true, "Show Zone Labels", group="Display")
+showInstitutionalPatterns = input.bool(true, "Show Institutional Patterns", group="Display")
+
+// Institutional Pattern Settings
+displacementThreshold = input.float(1.5, "Displacement Threshold (%)", minval=0.5, maxval=5.0, step=0.1, group="Institutional Patterns")
+consolidationBars = input.int(10, "Consolidation Period", minval=5, maxval=30, group="Institutional Patterns")
+imbalanceMinSize = input.float(0.5, "Minimum Imbalance Size (Points)", minval=0.25, maxval=3.0, step=0.25, group="Institutional Patterns")
+failureAttempts = input.int(3, "Minimum Seller Failure Attempts", minval=2, maxval=8, group="Institutional Patterns")
+
+// Zone Colors
+buyersControlColor = input.color(color.new(color.green, 80), "Buyers Control Color", group="Colors")
+sellersControlColor = input.color(color.new(color.red, 80), "Sellers Control Color", group="Colors")
+weeklyPivotColor = input.color(color.new(color.purple, 70), "Weekly Pivot Color", group="Colors")
+dmzColor = input.color(color.new(color.orange, 85), "DMZ Color", group="Colors")
+sellersExhaustionColor = input.color(color.new(color.blue, 80), "Sellers Exhaustion Color", group="Colors")
+displacementColor = input.color(color.new(color.lime, 70), "Displacement Color", group="Colors")
+imbalanceColor = input.color(color.new(color.yellow, 75), "Imbalance Color", group="Colors")
+aggressiveBuyingColor = input.color(color.new(color.aqua, 80), "Aggressive Buying Color", group="Colors")
+
+// === VARIABLES AND ARRAYS ===
+var line weeklyPivotLine = line(na)
+var box[] buyersControlZones = array.new<box>()
+var box[] sellersControlZones = array.new<box>()
+var box[] dmzZones = array.new<box>()
+var box[] sellersExhaustionZones = array.new<box>()
+var box[] displacementZones = array.new<box>()
+var box[] imbalanceZones = array.new<box>()
+var box[] aggressiveBuyingZones = array.new<box>()
+var label[] zoneLabels = array.new<label>()
+
+// Market Structure Variables
+var float[] swingHighs = array.new<float>()
+var float[] swingLows = array.new<float>()
+var int[] swingHighBars = array.new<int>()
+var int[] swingLowBars = array.new<int>()
+
+// Volume Analysis
+volSMA = ta.sma(volume, volSMALength)
+isHighVolume = volume > volSMA * highVolThreshold
+
+// === UTILITY FUNCTIONS ===
+
+// Function to clean old objects
+cleanOldObjects() =>
+    // Clean boxes
+    for i = array.size(buyersControlZones) - 1 to 0
+        if array.size(buyersControlZones) > 10
+            box.delete(array.get(buyersControlZones, i))
+            array.remove(buyersControlZones, i)
+        else
+            break
+    
+    // Clean other zone arrays similarly
+    for i = array.size(sellersControlZones) - 1 to 0
+        if array.size(sellersControlZones) > 10
+            box.delete(array.get(sellersControlZones, i))
+            array.remove(sellersControlZones, i)
+        else
+            break
+    
+    for i = array.size(dmzZones) - 1 to 0
+        if array.size(dmzZones) > 8
+            box.delete(array.get(dmzZones, i))
+            array.remove(dmzZones, i)
+        else
+            break
+    
+    for i = array.size(sellersExhaustionZones) - 1 to 0
+        if array.size(sellersExhaustionZones) > 8
+            box.delete(array.get(sellersExhaustionZones, i))
+            array.remove(sellersExhaustionZones, i)
+        else
+            break
+    
+    // Clean institutional pattern zones
+    for i = array.size(displacementZones) - 1 to 0
+        if array.size(displacementZones) > 5
+            box.delete(array.get(displacementZones, i))
+            array.remove(displacementZones, i)
+        else
+            break
+    
+    for i = array.size(imbalanceZones) - 1 to 0
+        if array.size(imbalanceZones) > 10
+            box.delete(array.get(imbalanceZones, i))
+            array.remove(imbalanceZones, i)
+        else
+            break
+    
+    for i = array.size(aggressiveBuyingZones) - 1 to 0
+        if array.size(aggressiveBuyingZones) > 8
+            box.delete(array.get(aggressiveBuyingZones, i))
+            array.remove(aggressiveBuyingZones, i)
+        else
+            break
+    
+    // Clean labels
+    for i = array.size(zoneLabels) - 1 to 0
+        if array.size(zoneLabels) > 20
+            label.delete(array.get(zoneLabels, i))
+            array.remove(zoneLabels, i)
+        else
+            break
+    true
+
+// Function to detect swing points
+detectSwingPoints() =>
+    // Swing High Detection
+    isSwingHigh = high == ta.highest(high, swingLookback * 2 + 1)[swingLookback]
+    if isSwingHigh and bar_index >= swingLookback
+        array.push(swingHighs, high[swingLookback])
+        array.push(swingHighBars, bar_index - swingLookback)
+        
+        // Keep only recent swing points
+        if array.size(swingHighs) > 20
+            array.shift(swingHighs)
+            array.shift(swingHighBars)
+    
+    // Swing Low Detection  
+    isSwingLow = low == ta.lowest(low, swingLookback * 2 + 1)[swingLookback]
+    if isSwingLow and bar_index >= swingLookback
+        array.push(swingLows, low[swingLookback])
+        array.push(swingLowBars, bar_index - swingLookback)
+        
+        // Keep only recent swing points
+        if array.size(swingLows) > 20
+            array.shift(swingLows)
+            array.shift(swingLowBars)
+
+// Function to determine market structure bias
+getMarketStructure() =>
+    bullishStructure = false
+    bearishStructure = false
+    
+    if array.size(swingHighs) >= 2 and array.size(swingLows) >= 2
+        recentHigh = array.get(swingHighs, array.size(swingHighs) - 1)
+        previousHigh = array.get(swingHighs, array.size(swingHighs) - 2)
+        recentLow = array.get(swingLows, array.size(swingLows) - 1)
+        previousLow = array.get(swingLows, array.size(swingLows) - 2)
+        
+        // Higher Highs and Higher Lows = Bullish Structure
+        bullishStructure := recentHigh > previousHigh and recentLow > previousLow
+        
+        // Lower Highs and Lower Lows = Bearish Structure
+        bearishStructure := recentHigh < previousHigh and recentLow < previousLow
+    
+    [bullishStructure, bearishStructure]
+
+// Function to calculate weekly pivot
+getWeeklyPivot() =>
+    weeklyTimeframe = timeframe.isintraday ? "1W" : "1M"
+    weeklyHigh = request.security(syminfo.tickerid, weeklyTimeframe, high[1], lookahead=barmerge.lookahead_off)
+    weeklyLow = request.security(syminfo.tickerid, weeklyTimeframe, low[1], lookahead=barmerge.lookahead_off)
+    weeklyClose = request.security(syminfo.tickerid, weeklyTimeframe, close[1], lookahead=barmerge.lookahead_off)
+    
+    pivot = (weeklyHigh + weeklyLow + weeklyClose) / 3
+    pivot
+
+// Function to detect institutional exhaustion patterns
+detectSellersExhaustion() =>
+    exhaustion = false
+    
+    // Look for:
+    // 1. Extended downward move (3+ consecutive lower lows)
+    // 2. Increasing volume on the decline
+    // 3. Price rejection at key support level
+    // 4. Reversal pattern (hammer, doji, or engulfing)
+    
+    if array.size(swingLows) >= 3
+        recentLow = array.get(swingLows, array.size(swingLows) - 1)
+        previousLow = array.get(swingLows, array.size(swingLows) - 2)
+        olderLow = array.get(swingLows, array.size(swingLows) - 3)
+        
+        // Extended decline
+        extendedDecline = recentLow < previousLow and previousLow < olderLow
+        
+        // Volume analysis
+        volIncrease = volume > volSMA * 1.2
+        
+        // Reversal patterns
+        bodySize = math.abs(close - open)
+        rangeSize = high - low
+        lowerWick = math.min(close, open) - low
+        upperWick = high - math.max(close, open)
+        
+        // Hammer pattern
+        isHammer = lowerWick > bodySize * 2 and upperWick < bodySize * 0.5 and close > open
+        
+        // Bullish engulfing approximation
+        isBullishEngulfing = close > open and close[1] < open[1] and close > open[1] and open < close[1] and bodySize > math.abs(close[1] - open[1]) * 1.2
+        
+        // Volume exhaustion
+        volExhaustion = volume > volSMA * highVolThreshold and close > (high + low) / 2
+        
+        exhaustion := extendedDecline and volIncrease and (isHammer or isBullishEngulfing or volExhaustion)
+    
+    exhaustion
+
+// Function to identify Decision Making Zone (DMZ)
+detectDMZ() =>
+    float dmzLevel = na
+    float dmzTop = na
+    float dmzBottom = na
+    
+    // DMZ occurs at:
+    // 1. Previous day's high/low
+    // 2. Round numbers (psychological levels)
+    // 3. Areas of consolidation
+    // 4. Gap fill levels
+    
+    if array.size(swingHighs) >= 1 and array.size(swingLows) >= 1
+        recentHigh = array.get(swingHighs, array.size(swingHighs) - 1)
+        recentLow = array.get(swingLows, array.size(swingLows) - 1)
+        
+        // Check if price is between recent swing points
+        priceInRange = close >= recentLow and close <= recentHigh
+        
+        // Look for consolidation (low volatility)
+        atr = ta.atr(14)
+        isLowVolatility = atr < ta.sma(atr, 20) * 0.8
+        
+        if priceInRange and isLowVolatility
+            dmzLevel := (recentHigh + recentLow) / 2
+            dmzTop := recentHigh
+            dmzBottom := recentLow
+    
+    [dmzLevel, dmzTop, dmzBottom]
+
+// Function to detect strong bullish displacement after consolidation
+detectBullishDisplacement() =>
+    displacement = false
+    displacementStart = na(float)
+    displacementEnd = na(float)
+    
+    // Check for consolidation period (low volatility)
+    atr14 = ta.atr(14)
+    avgATR = ta.sma(atr14, 20)
+    wasConsolidating = atr14[consolidationBars] < avgATR[consolidationBars] * 0.7
+    
+    // Check for strong bullish move
+    priceChange = (close - close[consolidationBars]) / close[consolidationBars] * 100
+    strongMove = priceChange > displacementThreshold
+    
+    // Confirm with volume
+    avgVol = ta.sma(volume, consolidationBars)
+    highVolumeMove = volume > avgVol * 1.3
+    
+    if wasConsolidating and strongMove and highVolumeMove
+        displacement := true
+        displacementStart := low[consolidationBars]
+        displacementEnd := high
+    
+    [displacement, displacementStart, displacementEnd]
+
+// Function to detect imbalance (Fair Value Gap)
+detectImbalance() =>
+    imbalance = false
+    imbalanceTop = na(float)
+    imbalanceBottom = na(float)
+    
+    // Check for gap between bars (Fair Value Gap)
+    if bar_index >= 2
+        // Bullish FVG: high[2] < low[0]
+        gapSize = low - high[2]
+        if gapSize > imbalanceMinSize and close > close[1]
+            imbalance := true
+            imbalanceTop := low
+            imbalanceBottom := high[2]
+    
+    [imbalance, imbalanceTop, imbalanceBottom]
+
+// Function to detect aggressive delta buying at the base
+detectAggressiveBuying() =>
+    aggressiveBuying = false
+    baseLevel = na(float)
+    
+    // Look for high volume at support with bullish price action
+    if array.size(swingLows) >= 1
+        recentLow = array.get(swingLows, array.size(swingLows) - 1)
+        nearSupport = math.abs(low - recentLow) <= minZoneHeight
+        
+        // Volume analysis
+        volRatio = volume / volSMA
+        strongVolume = volRatio > 2.0
+        
+        // Bullish price action (hammer-like or strong close)
+        bodySize = math.abs(close - open)
+        totalRange = high - low
+        lowerWick = math.min(close, open) - low
+        strongClose = close > (high + low) / 2
+        
+        wickStrength = totalRange > 0 ? lowerWick / totalRange : 0
+        isHammerLike = wickStrength > 0.4 and strongClose
+        
+        if nearSupport and strongVolume and (isHammerLike or close > open)
+            aggressiveBuying := true
+            baseLevel := recentLow
+    
+    [aggressiveBuying, baseLevel]
+
+// Function to detect failed seller attempts
+detectSellerFailures() =>
+    failures = 0
+    failureLevel = na(float)
+    
+    if array.size(swingLows) >= 1
+        supportLevel = array.get(swingLows, array.size(swingLows) - 1)
+        
+        // Count attempts to break below support in recent bars
+        for i = 1 to math.min(20, bar_index)
+            testLow = low[i]
+            testClose = close[i]
+            
+            // Check if price tested support but failed to close below
+            if testLow <= supportLevel + minZoneHeight * 0.5 and testClose > supportLevel
+                failures += 1
+        
+        if failures >= failureAttempts
+            failureLevel := supportLevel
+    
+    [failures >= failureAttempts, failureLevel]
+
+// === MAIN LOGIC ===
+
+// Clean old objects
+if barstate.islast
+    cleanOldObjects()
+
+// Detect swing points
+detectSwingPoints()
+
+// Get market structure
+[bullishStructure, bearishStructure] = getMarketStructure()
+
+// Weekly Pivot
+weeklyPivot = getWeeklyPivot()
+
+// Draw Weekly Pivot
+if showWeeklyPivot and not na(weeklyPivot)
+    if not na(weeklyPivotLine)
+        line.delete(weeklyPivotLine)
+    weeklyPivotLine := line.new(x1=bar_index-100, y1=weeklyPivot, x2=bar_index+20, y2=weeklyPivot, color=weeklyPivotColor, width=2, style=line.style_dashed, extend=extend.right)
+    
+    if showZoneLabels
+        pivotLabel = label.new(x=bar_index, y=weeklyPivot - minZoneHeight, text="Weekly Pivot: " + str.tostring(weeklyPivot, "#.##"), color=color.white, textcolor=weeklyPivotColor, style=label.style_label_up, size=size.normal)
+        array.push(zoneLabels, pivotLabel)
+
+// Buyers Control Above Zone
+if showBuyersControl and bullishStructure and array.size(swingLows) >= 1
+    recentLow = array.get(swingLows, array.size(swingLows) - 1)
+    recentLowBar = array.get(swingLowBars, array.size(swingLowBars) - 1)
+    
+    if isHighVolume and close > recentLow + minZoneHeight
+        buyersZoneTop = recentLow + minZoneHeight * 2
+        buyersZoneBottom = recentLow + minZoneHeight
+        
+        buyersBox = box.new(left=recentLowBar, top=buyersZoneTop, right=bar_index + 20, bottom=buyersZoneBottom, bgcolor=buyersControlColor, border_color=color.new(color.green, 50), border_width=1, extend=extend.right)
+        array.push(buyersControlZones, buyersBox)
+        
+        if showZoneLabels
+            labelY = math.min(buyersZoneBottom - minZoneHeight, low - minZoneHeight * 0.5)
+            buyersLabel = label.new(x=bar_index + 5, y=labelY, text="📈 BUYERS CONTROL\nPrice: " + str.tostring(buyersZoneBottom, "#.##") + " - " + str.tostring(buyersZoneTop, "#.##"), color=color.white, textcolor=color.green, style=label.style_label_up, size=size.small)
+            array.push(zoneLabels, buyersLabel)
+
+// Sellers Control Below Zone
+if showSellersControl and bearishStructure and array.size(swingHighs) >= 1
+    recentHigh = array.get(swingHighs, array.size(swingHighs) - 1)
+    recentHighBar = array.get(swingHighBars, array.size(swingHighBars) - 1)
+    
+    if isHighVolume and close < recentHigh - minZoneHeight
+        sellersZoneBottom = recentHigh - minZoneHeight * 2
+        sellersZoneTop = recentHigh - minZoneHeight
+        
+        sellersBox = box.new(left=recentHighBar, top=sellersZoneTop, right=bar_index + 20, bottom=sellersZoneBottom, bgcolor=sellersControlColor, border_color=color.new(color.red, 50), border_width=1, extend=extend.right)
+        array.push(sellersControlZones, sellersBox)
+        
+        if showZoneLabels
+            labelY = math.min(sellersZoneBottom - minZoneHeight, low - minZoneHeight * 0.5)
+            sellersLabel = label.new(x=bar_index + 5, y=labelY, text="📉 SELLERS CONTROL\nPrice: " + str.tostring(sellersZoneBottom, "#.##") + " - " + str.tostring(sellersZoneTop, "#.##"), color=color.white, textcolor=color.red, style=label.style_label_up, size=size.small)
+            array.push(zoneLabels, sellersLabel)
+
+// Decision Making Zone (DMZ)
+[dmzLevel, dmzTop, dmzBottom] = detectDMZ()
+if showDMZ and not na(dmzLevel) and not na(dmzTop) and not na(dmzBottom)
+    dmzBox = box.new(left=bar_index-20, top=dmzTop, right=bar_index + 20, bottom=dmzBottom, bgcolor=dmzColor, border_color=color.new(color.orange, 60), border_width=2, extend=extend.right)
+    array.push(dmzZones, dmzBox)
+    
+    if showZoneLabels
+        labelY = math.min(dmzBottom - minZoneHeight, low - minZoneHeight * 0.5)
+        dmzLabel = label.new(x=bar_index + 5, y=labelY, text="⚖️ DECISION ZONE\nRange: " + str.tostring(dmzBottom, "#.##") + " - " + str.tostring(dmzTop, "#.##"), color=color.white, textcolor=color.orange, style=label.style_label_up, size=size.normal)
+        array.push(zoneLabels, dmzLabel)
+
+// Sellers Exhaustion Zone
+if showSellersExhaustion and detectSellersExhaustion()
+    exhaustionTop = high + minZoneHeight
+    exhaustionBottom = low
+    
+    exhaustionBox = box.new(left=bar_index-5, top=exhaustionTop, right=bar_index + 20, bottom=exhaustionBottom, bgcolor=sellersExhaustionColor, border_color=color.new(color.blue, 60), border_width=2, extend=extend.right)
+    array.push(sellersExhaustionZones, exhaustionBox)
+    
+    if showZoneLabels
+        labelY = math.min(exhaustionBottom - minZoneHeight, low - minZoneHeight * 1.5)
+        exhaustionLabel = label.new(x=bar_index + 5, y=labelY, text="💥 SELLERS EXHAUSTION\nReversal Zone: " + str.tostring(exhaustionBottom, "#.##"), color=color.white, textcolor=color.blue, style=label.style_label_up, size=size.small)
+        array.push(zoneLabels, exhaustionLabel)
+
+// === INSTITUTIONAL PATTERN DETECTION ===
+
+// Strong Bullish Displacement
+if showInstitutionalPatterns
+    [displacement, dispStart, dispEnd] = detectBullishDisplacement()
+    if displacement and not na(dispStart) and not na(dispEnd)
+        dispBox = box.new(left=bar_index-consolidationBars, top=dispEnd, right=bar_index + 10, bottom=dispStart, bgcolor=displacementColor, border_color=color.new(color.lime, 40), border_width=2, extend=extend.right)
+        array.push(displacementZones, dispBox)
+        
+        if showZoneLabels
+            dispLabel = label.new(x=bar_index + 5, y=dispStart - minZoneHeight, text="🚀 BULLISH DISPLACEMENT\nMove: " + str.tostring((dispEnd-dispStart)/dispStart*100, "#.#") + "%", color=color.white, textcolor=color.lime, style=label.style_label_up, size=size.small)
+            array.push(zoneLabels, dispLabel)
+    
+    // Imbalance Detection
+    [imbalance, imbTop, imbBottom] = detectImbalance()
+    if imbalance and not na(imbTop) and not na(imbBottom)
+        imbBox = box.new(left=bar_index-2, top=imbTop, right=bar_index + 15, bottom=imbBottom, bgcolor=imbalanceColor, border_color=color.new(color.yellow, 50), border_width=1, extend=extend.right)
+        array.push(imbalanceZones, imbBox)
+        
+        if showZoneLabels
+            imbLabel = label.new(x=bar_index + 5, y=imbBottom - minZoneHeight * 0.3, text="⚡ IMBALANCE\nGap: " + str.tostring(imbTop - imbBottom, "#.##"), color=color.white, textcolor=color.yellow, style=label.style_label_up, size=size.tiny)
+            array.push(zoneLabels, imbLabel)
+    
+    // Aggressive Buying Detection
+    [aggBuying, baseLevel] = detectAggressiveBuying()
+    if aggBuying and not na(baseLevel)
+        buyingBox = box.new(left=bar_index-3, top=baseLevel + minZoneHeight, right=bar_index + 15, bottom=baseLevel, bgcolor=aggressiveBuyingColor, border_color=color.new(color.aqua, 50), border_width=2, extend=extend.right)
+        array.push(aggressiveBuyingZones, buyingBox)
+        
+        if showZoneLabels
+            buyingLabel = label.new(x=bar_index + 5, y=baseLevel - minZoneHeight * 0.5, text="💪 AGGRESSIVE BUYING\nBase: " + str.tostring(baseLevel, "#.##"), color=color.white, textcolor=color.aqua, style=label.style_label_up, size=size.small)
+            array.push(zoneLabels, buyingLabel)
+    
+    // Seller Failure Detection
+    [sellersFailed, failLevel] = detectSellerFailures()
+    if sellersFailed and not na(failLevel)
+        if showZoneLabels
+            failLabel = label.new(x=bar_index, y=failLevel + minZoneHeight * 0.5, text="❌ SELLERS FAILED", color=color.white, textcolor=color.red, style=label.style_label_down, size=size.tiny)
+            array.push(zoneLabels, failLabel)
+
+// === ALERTS ===
+// Alert conditions for real-time trading
+alertcondition(bullishStructure and isHighVolume, "Buyers Control Zone", "Buyers taking control - potential long setup")
+alertcondition(bearishStructure and isHighVolume, "Sellers Control Zone", "Sellers taking control - potential short setup")
+alertcondition(not na(dmzLevel), "Decision Making Zone", "Price entering DMZ - watch for direction")
+alertcondition(detectSellersExhaustion(), "Sellers Exhaustion", "Potential reversal - sellers exhausted")
+
+// Institutional Pattern Alerts
+[displacement, dispStart, dispEnd] = detectBullishDisplacement()
+[imbalance, imbTop, imbBottom] = detectImbalance()
+[aggBuying, baseLevel] = detectAggressiveBuying()
+[sellersFailed, failLevel] = detectSellerFailures()
+
+alertcondition(displacement, "Bullish Displacement", "Strong bullish move detected after consolidation")
+alertcondition(imbalance, "Imbalance Created", "Fair Value Gap detected - potential fill zone")
+alertcondition(aggBuying, "Aggressive Buying", "Heavy institutional buying at support level")
+alertcondition(sellersFailed, "Seller Failure", "Multiple failed attempts to break support")
+
+// === TABLE FOR CURRENT MARKET CONDITIONS ===
+if barstate.islast
+    var table infoTable = table.new(position.top_right, 2, 6, bgcolor=color.white, border_width=1)
+    
+    marketBias = bullishStructure ? "BULLISH" : bearishStructure ? "BEARISH" : "NEUTRAL"
+    biasColor = bullishStructure ? color.green : bearishStructure ? color.red : color.gray
+    
+    table.cell(infoTable, 0, 0, "Market Structure", text_color=color.black, text_size=size.small)
+    table.cell(infoTable, 1, 0, marketBias, text_color=biasColor, text_size=size.small)
+    
+    table.cell(infoTable, 0, 1, "Weekly Pivot", text_color=color.black, text_size=size.small)
+    table.cell(infoTable, 1, 1, not na(weeklyPivot) ? str.tostring(weeklyPivot, "#.##") : "N/A", text_color=color.purple, text_size=size.small)
+    
+    table.cell(infoTable, 0, 2, "Volume Status", text_color=color.black, text_size=size.small)
+    table.cell(infoTable, 1, 2, isHighVolume ? "HIGH" : "NORMAL", text_color=isHighVolume ? color.orange : color.gray, text_size=size.small)
+    
+    table.cell(infoTable, 0, 3, "Current Price", text_color=color.black, text_size=size.small)
+    table.cell(infoTable, 1, 3, str.tostring(close, "#.##"), text_color=color.black, text_size=size.small)
+    
+    table.cell(infoTable, 0, 4, "Trend Strength", text_color=color.black, text_size=size.small)
+    trendStrength = bullishStructure and isHighVolume ? "STRONG UP" : bearishStructure and isHighVolume ? "STRONG DOWN" : "WEAK"
+    strengthColor = bullishStructure and isHighVolume ? color.green : bearishStructure and isHighVolume ? color.red : color.gray
+    table.cell(infoTable, 1, 4, trendStrength, text_color=strengthColor, text_size=size.small)
+    
+    table.cell(infoTable, 0, 5, "Zone Count", text_color=color.black, text_size=size.small)
+    activeZones = array.size(buyersControlZones) + array.size(sellersControlZones) + array.size(dmzZones) + array.size(sellersExhaustionZones) + array.size(displacementZones) + array.size(imbalanceZones) + array.size(aggressiveBuyingZones)
+    table.cell(infoTable, 1, 5, str.tostring(activeZones), text_color=color.black, text_size=size.small)
+
+// === PLOTS FOR DEBUGGING ===
+plot(weeklyPivot, "Weekly Pivot Level", color=color.new(weeklyPivotColor, 70), linewidth=1)
+plotchar(bullishStructure, "Bullish Structure", "▲", location.belowbar, color.green, size=size.tiny)
+plotchar(bearishStructure, "Bearish Structure", "▼", location.abovebar, color.red, size=size.tiny)
+plotchar(isHighVolume, "High Volume", "V", location.belowbar, color.orange, size=size.tiny)
+plotchar(detectSellersExhaustion(), "Sellers Exhaustion", "E", location.belowbar, color.blue, size=size.small)
+
+// Institutional Pattern Debug Plots
+plotchar(displacement, "Displacement", "D", location.belowbar, color.lime, size=size.tiny)
+plotchar(imbalance, "Imbalance", "I", location.belowbar, color.yellow, size=size.tiny)
+plotchar(aggBuying, "Aggressive Buying", "A", location.belowbar, color.aqua, size=size.tiny)
+plotchar(sellersFailed, "Seller Failed", "F", location.abovebar, color.red, size=size.tiny)

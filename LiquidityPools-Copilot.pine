@@ -1,0 +1,133 @@
+//@version=5
+indicator("Liquidity Pools Auto Marking (NAS100)", overlay = true, max_lines_count = 500, max_labels_count = 500)
+
+//-------------------------
+// Inputs
+//-------------------------
+liqLookback      = input.int(5, "Swing length (pivots)", minval = 2)
+eqToleranceTicks = input.float(5.0, "Equal High/Low tolerance (points)", minval = 0.1)
+showSwings       = input.bool(true, "Show Swing High/Low Liquidity")
+showEqualHL      = input.bool(true, "Show Equal High/Low Liquidity")
+showSessions     = input.bool(true, "Show Session High/Low Liquidity")
+
+sessionLondon    = input.session("0700-1000", "London Killzone (Exchange Time)")
+sessionNY        = input.session("1330-1600", "New York Killzone (Exchange Time)")
+
+//-------------------------
+// Utility
+//-------------------------
+var float  naFloat = na
+var color  bullCol = color.new(color.lime, 0)
+var color  bearCol = color.new(color.red, 0)
+var color  eqCol   = color.new(color.orange, 0)
+var color  sesCol  = color.new(color.aqua, 60)
+
+// Convert tolerance from points to price units (assuming NAS100 ~ 1 point = 1.0)
+tolerance = eqToleranceTicks
+
+//-------------------------
+// 1. Swing Highs / Lows (Liquidity above/below)
+//-------------------------
+ph = ta.pivothigh(high, liqLookback, liqLookback)
+pl = ta.pivotlow(low, liqLookback, liqLookback)
+
+isSwingHigh = not na(ph)
+isSwingLow  = not na(pl)
+
+if showSwings and isSwingHigh
+    line.new(bar_index[liqLookback], ph, bar_index, ph, extend = extend.right, color = bearCol, style = line.style_dotted, width = 1)
+    label.new(bar_index[liqLookback], ph, "SH LQ", style = label.style_label_down, color = bearCol, textcolor = color.white, size = size.tiny)
+
+if showSwings and isSwingLow
+    line.new(bar_index[liqLookback], pl, bar_index, pl, extend = extend.right, color = bullCol, style = line.style_dotted, width = 1)
+    label.new(bar_index[liqLookback], pl, "SL LQ", style = label.style_label_up, color = bullCol, textcolor = color.white, size = size.tiny)
+
+//-------------------------
+// 2. Equal Highs / Equal Lows Liquidity
+//   - Looks for recent pivots at similar prices
+//-------------------------
+
+// Store recent pivot highs/lows in arrays
+var highsArr = array.new_float()
+var lowsArr  = array.new_float()
+var barsArr  = array.new_int()
+
+if isSwingHigh
+    array.push(highsArr, ph)
+    array.push(barsArr, bar_index[liqLookback])
+
+if isSwingLow
+    array.push(lowsArr, pl)
+    array.push(barsArr, bar_index[liqLookback])
+
+// Helper: find equal highs
+f_markEqualHighs() =>
+    if array.size(highsArr) >= 2
+        lastIdx = array.size(highsArr) - 1
+        prevIdx = lastIdx - 1
+        h1 = array.get(highsArr, prevIdx)
+        h2 = array.get(highsArr, lastIdx)
+        b1 = array.get(barsArr, prevIdx)
+        b2 = array.get(barsArr, lastIdx)
+        if math.abs(h1 - h2) <= tolerance
+            // Mark liquidity above equal highs
+            eqPrice = math.max(h1, h2)
+            line.new(b1, eqPrice, bar_index, eqPrice, extend = extend.right, color = eqCol, style = line.style_solid, width = 2)
+            label.new(b2, eqPrice, "EQH LQ", style = label.style_label_down, color = eqCol, textcolor = color.white, size = size.tiny)
+
+// Helper: find equal lows
+f_markEqualLows() =>
+    if array.size(lowsArr) >= 2
+        lastIdx = array.size(lowsArr) - 1
+        prevIdx = lastIdx - 1
+        l1 = array.get(lowsArr, prevIdx)
+        l2 = array.get(lowsArr, lastIdx)
+        b1 = array.get(barsArr, prevIdx)
+        b2 = array.get(barsArr, lastIdx)
+        if math.abs(l1 - l2) <= tolerance
+            // Mark liquidity below equal lows
+            eqPrice = math.min(l1, l2)
+            line.new(b1, eqPrice, bar_index, eqPrice, extend = extend.right, color = eqCol, style = line.style_solid, width = 2)
+            label.new(b2, eqPrice, "EQL LQ", style = label.style_label_up, color = eqCol, textcolor = color.white, size = size.tiny)
+
+if showEqualHL
+    f_markEqualHighs()
+    f_markEqualLows()
+
+//-------------------------
+// 3. Session Highs / Lows (London & NY)
+//-------------------------
+inLondon = showSessions and time(timeframe.period, sessionLondon)
+inNY     = showSessions and time(timeframe.period, sessionNY)
+
+var float londonHigh = na
+var float londonLow  = na
+var float nyHigh     = na
+var float nyLow      = na
+
+// London session tracking
+if inLondon
+    londonHigh := na(londonHigh) ? high : math.max(londonHigh, high)
+    londonLow  := na(londonLow)  ? low  : math.min(londonLow, low)
+else
+    // When session ends, draw lines once
+    if not na(londonHigh) and not na(londonLow)
+        line.new(bar_index - 1, londonHigh, bar_index, londonHigh, extend = extend.right, color = sesCol, style = line.style_dashed, width = 1)
+        line.new(bar_index - 1, londonLow,  bar_index, londonLow,  extend = extend.right, color = sesCol, style = line.style_dashed, width = 1)
+        label.new(bar_index - 1, londonHigh, "London High", style = label.style_label_down, color = sesCol, textcolor = color.white, size = size.tiny)
+        label.new(bar_index - 1, londonLow,  "London Low",  style = label.style_label_up, color = sesCol, textcolor = color.white, size = size.tiny)
+    londonHigh := na
+    londonLow  := na
+
+// New York session tracking
+if inNY
+    nyHigh := na(nyHigh) ? high : math.max(nyHigh, high)
+    nyLow  := na(nyLow)  ? low  : math.min(nyLow, low)
+else
+    if not na(nyHigh) and not na(nyLow)
+        line.new(bar_index - 1, nyHigh, bar_index, nyHigh, extend = extend.right, color = sesCol, style = line.style_dashed, width = 1)
+        line.new(bar_index - 1, nyLow,  bar_index, nyLow,  extend = extend.right, color = sesCol, style = line.style_dashed, width = 1)
+        label.new(bar_index - 1, nyHigh, "NY High", style = label.style_label_down, color = sesCol, textcolor = color.white, size = size.tiny)
+        label.new(bar_index - 1, nyLow,  "NY Low",  style = label.style_label_up, color = sesCol, textcolor = color.white, size = size.tiny)
+    nyHigh := na
+    nyLow  := na
